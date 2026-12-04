@@ -1,0 +1,139 @@
+# -*- Mode: Python -*- vi:si:et:sw=4:sts=4:ts=4:syntax=python
+#
+# ONNX Runtime for the flu-plugins-ai-gstreamer stack.
+#
+# Linux is the debug platform (HOW-TO-WORK.md §1.4); Android is a delivery
+# target. Both build the same pinned source: the Intel fork at the upstream
+# 1.33.0 commit, because the canonical microsoft/onnxruntime repository is not
+# reachable from every build environment.
+#
+# The GStreamer side needs the headers (ORT_API_VERSION) and the unversioned
+# library at build time; at run time the plugin dlopens it.
+import sys
+from pathlib import Path
+
+from cerbero.build.build import modify_environment
+from cerbero.enums import DistroVersion
+from cerbero.utils import shell
+
+ORT_COMMIT = '63163cb01727a5ed0c954f970f942848e860e682'
+
+
+class Recipe(recipe.Recipe):
+    name = 'onnxruntime'
+    version = '1.33.0'
+    stype = SourceType.TARBALL
+    url = 'https://github.com/intel/onnxruntime/archive/' + ORT_COMMIT + '.tar.gz'
+    tarball_name = '%(name)s-%(version)s.tar.gz'
+    tarball_dirname = 'onnxruntime-' + ORT_COMMIT
+    tarball_checksum = 'e3b851bbb89059b61dd98fd0db60c82940e0e36d08403958cc7f70a70babd225'
+    btype = BuildType.CUSTOM
+    licenses = [{License.MIT: ['LICENSE']}]
+
+    files_libs = ['libonnxruntime']
+    files_devel = [
+        'include/onnxruntime',
+        '%(libdir)s/pkgconfig/libonnxruntime.pc',
+    ]
+
+    # Variables that describe Cerbero's toolchain. ORT's build.py configures its
+    # own toolchain (the NDK on Android, the host compiler on Linux), so these
+    # must not leak into it.
+    _toolchain_env = (
+        'CC', 'CXX', 'CPP', 'LD', 'AR', 'AS', 'NM', 'RANLIB', 'STRIP',
+        'OBJCOPY', 'OBJDUMP', 'READELF', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS',
+        'LDFLAGS', 'PKG_CONFIG', 'PKG_CONFIG_LIBDIR', 'PKG_CONFIG_PATH',
+        'PKG_CONFIG_SYSROOT_DIR', 'CMAKE_TOOLCHAIN_FILE', 'CMAKE_C_COMPILER',
+        'CMAKE_CXX_COMPILER', 'CMAKE_C_FLAGS', 'CMAKE_CXX_FLAGS',
+        'ANDROID_NDK_ROOT', 'PYTHONPATH', 'LD_LIBRARY_PATH',
+    )
+
+    def prepare(self):
+        platform = self.config.target_platform
+        if platform not in (Platform.ANDROID, Platform.LINUX):
+            raise InvalidRecipeError(self, 'ONNX Runtime is built for Linux and Android only')
+
+        if platform == Platform.ANDROID:
+            abi = {
+                Architecture.ARM64: 'arm64-v8a',
+                Architecture.ARMv7: 'armeabi-v7a',
+                Architecture.X86: 'x86',
+                Architecture.X86_64: 'x86_64',
+            }.get(self.config.target_arch)
+            if abi is None:
+                raise InvalidRecipeError(self, 'Unsupported Android architecture: {}'.format(self.config.target_arch))
+            self.android_abi = abi
+            self.android_sdk_path = self._find_android_sdk()
+            self.android_api = DistroVersion.get_android_api_version(self.config.target_distro_version)
+
+        # Keep build products out of the source tree.
+        self.build_dir = Path(self.config.sources, self.package_name + '-build').as_posix()
+        self.ort_build_dir = Path(self.build_dir, 'ort').as_posix()
+        self.venv_dir = Path(self.build_dir, 'venv').as_posix()
+
+    def _find_android_sdk(self):
+        sdk = self.env.get('ANDROID_HOME') or self.env.get('ANDROID_SDK_ROOT')
+        if sdk:
+            return sdk
+        # android.config points ANDROID_NDK_HOME at <sdk>/ndk/<version> in the
+        # usual layout; fall back to that to avoid requiring ANDROID_HOME.
+        ndk = Path(self.env['ANDROID_NDK_HOME'])
+        if ndk.parent.name == 'ndk':
+            return ndk.parent.parent.as_posix()
+        raise InvalidRecipeError(self, 'Could not locate the Android SDK; set ANDROID_HOME')
+
+    def _build_env(self):
+        env = self.env.copy()
+        for var in self._toolchain_env:
+            env.pop(var, None)
+        return env
+
+    @modify_environment
+    async def configure(self):
+        python = sys.executable
+        await shell.async_call([python, '-m', 'venv', self.venv_dir],
+                               logfile=self.logfile, env=self._build_env())
+        pip = Path(self.venv_dir, 'bin', 'pip').as_posix()
+        await shell.async_call([pip, 'install', '--upgrade', 'pip'],
+                               logfile=self.logfile, env=self._build_env())
+        requirements = Path(self.src_dir, 'requirements.txt').as_posix()
+        await shell.async_call([pip, 'install', '-r', requirements],
+                               logfile=self.logfile, env=self._build_env())
+
+    @modify_environment
+    async def compile(self):
+        python = Path(self.venv_dir, 'bin', 'python').as_posix()
+        build_py = Path(self.src_dir, 'tools', 'ci_build', 'build.py').as_posix()
+        cmd = [
+            python, build_py,
+            '--build_dir', self.ort_build_dir,
+            '--config', 'Release',
+            '--build_shared_lib',
+            '--parallel',
+            '--update',
+            '--build',
+            '--skip_tests',
+            '--skip_submodule_sync',
+            '--use_xnnpack',
+            '--compile_no_warning_as_error',
+            '--cmake_generator', 'Ninja',
+            '--cmake_extra_defines',
+            'CMAKE_INSTALL_PREFIX=' + self.config.prefix,
+            'onnxruntime_BUILD_UNIT_TESTS=OFF',
+        ]
+        if self.config.target_platform == Platform.ANDROID:
+            cmd += [
+                '--android',
+                '--android_sdk_path', self.android_sdk_path,
+                '--android_ndk_path', self.env['ANDROID_NDK_HOME'],
+                '--android_abi', self.android_abi,
+                '--android_api', str(self.android_api),
+                '--use_nnapi',
+            ]
+        await shell.async_call(cmd, self.src_dir, logfile=self.logfile, env=self._build_env())
+
+    @modify_environment
+    async def install(self):
+        build_config_dir = Path(self.ort_build_dir, 'Release').as_posix()
+        await shell.async_call(['cmake', '--install', build_config_dir],
+                               logfile=self.logfile, env=self._build_env())
