@@ -9,6 +9,7 @@
 #
 # The GStreamer side needs the headers (ORT_API_VERSION) and the unversioned
 # library at build time; at run time the plugin dlopens it.
+import shutil
 import sys
 from pathlib import Path
 
@@ -137,3 +138,13 @@ class Recipe(recipe.Recipe):
         build_config_dir = Path(self.ort_build_dir, 'Release').as_posix()
         await shell.async_call(['cmake', '--install', build_config_dir],
                                logfile=self.logfile, env=self._build_env())
+        # ORT installs its pkg-config file under lib/pkgconfig, while Cerbero's
+        # meson searches <prefix>/<rel_libdir>/pkgconfig. Put a copy where it is
+        # looked for: gst-plugins-bad then resolves libonnxruntime through
+        # pkg-config, and its find_library fallback (which cannot query libdir)
+        # is never reached.
+        pc_source = Path(self.config.prefix, 'lib', 'pkgconfig', 'libonnxruntime.pc')
+        if pc_source.is_file():
+            pc_target_dir = Path(self.config.libdir, 'pkgconfig')
+            pc_target_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pc_source, pc_target_dir / pc_source.name)
